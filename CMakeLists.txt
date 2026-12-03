@@ -18,7 +18,7 @@ option(SIMDJSON_MSGPACK_COMPETITION "Benchmark other libraries too" OFF)
 
 include(FetchContent)
 FetchContent_Declare(simdjson
-  URL https://github.com/simdjson/simdjson/archive/refs/tags/v5.0.7.tar.gz
+  URL https://github.com/simdjson/simdjson/archive/refs/tags/v5.3.0.tar.gz
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 set(SIMDJSON_DEVELOPER_MODE OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(simdjson)
