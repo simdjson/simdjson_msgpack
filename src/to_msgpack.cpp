@@ -415,6 +415,10 @@ struct msgpack_writer::impl {
     std::vector<header> headers;
     std::vector<std::unique_ptr<internal::buffer>> scratch;
     worker() {
+#ifdef SIMDJSON_THREADS_ENABLED
+      // The threads already run in parallel: no stage 1 thread per parser.
+      parser.threaded = false;
+#endif
       for (size_t k = 0; k < internal::slots_per_thread; k++) {
         scratch.emplace_back(new internal::buffer);
       }
