@@ -43,7 +43,7 @@ The simplest way: take two files from a
 [release](https://github.com/simdjson/simdjson_msgpack/releases),
 `simdjson_msgpack.h` and `simdjson_msgpack.cpp` (or `singleheader.zip`, which
 holds both), and the two files of a
-[simdjson release](https://github.com/simdjson/simdjson/releases) (5.0.7 or
+[simdjson release](https://github.com/simdjson/simdjson/releases) (5.3.0 or
 later), `simdjson.h` and `simdjson.cpp`. Put the four files in one directory,
 include `simdjson_msgpack.h`, and compile the two source files with yours, as
 C++17:
@@ -285,7 +285,7 @@ cmake --build build
 ctest --test-dir build    # the tests and the example
 ```
 
-CMake downloads simdjson 5.0.7. Options: `SIMDJSON_MSGPACK_TESTS`,
+CMake downloads simdjson 5.3.0. Options: `SIMDJSON_MSGPACK_TESTS`,
 `SIMDJSON_MSGPACK_BENCHMARKS` and `SIMDJSON_MSGPACK_EXAMPLES` (on by default),
 and `SIMDJSON_MSGPACK_COMPETITION` (off), which downloads nlohmann/json,
 yyjson, RapidJSON and mpack and builds `bench_competition`.

@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
-  SIMDJSON_VERSION: v5.0.7
+  SIMDJSON_VERSION: v5.3.0
 
 jobs:
   test:

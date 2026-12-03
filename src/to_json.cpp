@@ -216,14 +216,14 @@ class decoder {
   simdjson_inline bool has(size_t n) const { return size_t(end_ - in_) >= n; }
 
   simdjson_inline void put_uint(uint64_t x) {
-    out_ = simdjson::internal::write_uint_jeaiii(out_, x);
+    out_ = simdjson::internal::write_uint(out_, x);
   }
   simdjson_inline void put_int(int64_t x) {
     const bool negative = x < 0;
     *out_ = '-';
     out_ += negative;
     const uint64_t magnitude = negative ? 0 - static_cast<uint64_t>(x) : static_cast<uint64_t>(x);
-    out_ = simdjson::internal::write_uint_jeaiii(out_, magnitude);
+    out_ = simdjson::internal::write_uint(out_, magnitude);
   }
   // The shortest representation that gives back x, with a decimal point or
   // an exponent (1.0, not 1), so that it reads back as a floating-point
