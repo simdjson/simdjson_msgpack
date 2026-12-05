@@ -20,6 +20,8 @@
 #include "buffer.h"
 #include "parallel.h"
 
+#include <mutex>
+
 namespace simdjson_msgpack {
 namespace {
 
@@ -440,51 +442,132 @@ struct msgpack_writer::impl {
       const void* nl = std::memchr(data + i * block, '\n', length - i * block);
       return nl == nullptr ? length : size_t(static_cast<const char*>(nl) - data) + 1;
     };
-    const size_t threads = std::min(options.threads, n);
+    auto get = [&](size_t, size_t i, padded_string_view* part) {
+      const size_t begin = block_start(i);
+      const size_t end = std::max(begin, block_start(i + 1));
+      *part = padded_string_view(data + begin, end - begin, json.capacity() - begin);
+      return status{};
+    };
+    // MessagePack is seldom larger than its JSON: one allocation, usually.
+    return parallel(n, length, get, count).ok;
+  }
+
+  status write_blocks(const ndjson_blocks& blocks, size_t* count) {
+    const size_t start = out.size();
+    if (blocks.count == 0) return status{};
+    if (!blocks.get) return status{"the blocks have no get function"};
+    try {
+      outcome o = parallel(blocks.count, blocks.size_hint, blocks.get, count);
+      if (o.ok) return status{};
+      out.resize(start);
+      if (!o.got.ok()) return o.got;
+      return status{error_message(o.error) + std::string(" (block ") + std::to_string(o.block) +
+                    ", document " + std::to_string(o.document) + ")"};
+    } catch (const std::bad_alloc&) {
+      out.resize(start);
+      return status{"out of memory"};
+    }
+  }
+
+  // How a parallel conversion went: on failure, the first block that failed,
+  // and either the error of get or that of the conversion (and the document
+  // in the block).
+  struct outcome {
+    bool ok{true};
+    size_t block{0};
+    status got;
+    error_code error{SUCCESS};
+    size_t document{0};
+  };
+
+  // Converts n blocks on several threads, in order, at the end of out:
+  // get(worker, i, &part) gives block i. We reserve reserve bytes. Throws
+  // std::bad_alloc if the output cannot grow. On failure, the caller
+  // truncates out.
+  template <typename Get>
+  outcome parallel(size_t n, size_t reserve, const Get& get, size_t* count) {
+    const size_t threads = std::max<size_t>(std::min(options.threads, n), 1);
     if (workers.size() < threads) workers.resize(threads);
     for (auto& w : workers) {
       if (!w) w.reset(new worker);
     }
-    // MessagePack is seldom larger than its JSON: one allocation, usually.
-    out.reserve(length);
+    if (reserve != 0) out.reserve(reserve);
     internal::ordered_output placed(out, n);
     std::vector<size_t> counts(n, 0);
     std::atomic<bool> failed{false};
     std::atomic<size_t> next{0};
+    std::mutex mutex;
+    outcome first;  // under mutex
+    first.block = n;
+    auto fail = [&](outcome o) {
+      failed = true;
+      std::lock_guard<std::mutex> lock(mutex);
+      if (o.block <= first.block) first = std::move(o);
+    };
     internal::run_threads(threads, [&](size_t w) {
+      size_t i = n;
       try {
         worker& me = *workers[w];
         internal::ordered_slots slots(placed, me.scratch);
         for (;;) {
           internal::buffer* into = slots.take(failed);  // before the block
           if (into == nullptr) return;
-          const size_t i = next++;
-          if (i >= n || failed) break;
-          const size_t begin = block_start(i);
-          const size_t end = std::max(begin, block_start(i + 1));
-          if (begin != end) {
-            padded_string_view part(data + begin, end - begin, json.capacity() - begin);
+          // Every block taken is converted: the blocks before the first one
+          // that fails are all converted, for its error to be the one given.
+          if (failed) break;
+          i = next++;
+          if (i >= n) break;
+          padded_string_view part;
+          status s = get(w, i, &part);
+          if (!s.ok()) {
+            outcome o;
+            o.ok = false;
+            o.block = i;
+            o.got = std::move(s);
+            return fail(std::move(o));
+          }
+          if (part.size() != 0) {
             ndjson_result r = ndjson(part, me.parser, me.headers, *into);
             if (r.error) {
-              failed = true;
-              return;
+              outcome o;
+              o.ok = false;
+              o.block = i;
+              o.error = r.error;
+              o.document = r.count;
+              return fail(std::move(o));
             }
             counts[i] = r.count;
           }
           slots.converted(i, into);  // an empty block too, for the blocks after it
         }
         slots.flush(failed);
-      } catch (...) {  // std::bad_alloc: the others stop, we convert in one thread
-        failed = true;
+      } catch (const std::bad_alloc&) {
+        outcome o;
+        o.ok = false;
+        o.block = i;
+        o.got = status{"out of memory"};
+        fail(std::move(o));
+      } catch (const std::exception& e) {
+        outcome o;
+        o.ok = false;
+        o.block = i;
+        o.got = status{e.what()};
+        fail(std::move(o));
       }
     });
     if (placed.lost()) throw std::bad_alloc();  // the output itself: no second try
-    if (failed) return false;
+    if (failed) {
+      if (first.ok) {  // a thread stopped without an outcome: should not happen
+        first.ok = false;
+        first.got = status{"out of memory"};
+      }
+      return first;
+    }
     placed.finish(n);
     size_t documents = 0;
     for (size_t c : counts) documents += c;
     if (count != nullptr) *count += documents;
-    return true;
+    return outcome{};
   }
 };
 
@@ -525,6 +608,10 @@ status msgpack_writer::write_json(const char* json, size_t length) {
 
 status msgpack_writer::write_ndjson(padded_string_view json, size_t* count) {
   return impl_->write_ndjson(json, count);
+}
+
+status msgpack_writer::write_ndjson(const ndjson_blocks& blocks, size_t* count) {
+  return impl_->write_blocks(blocks, count);
 }
 
 status msgpack_writer::write_ndjson(const char* json, size_t length, size_t* count) {
