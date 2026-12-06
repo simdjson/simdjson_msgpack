@@ -777,7 +777,116 @@ static void test_json_mutations() {
   }
 }
 
+// Blocks of lines, which each worker copies into its own buffer (allocated to
+// the size of the block and its padding, for AddressSanitizer), as it would
+// decompress them.
+struct line_blocks {
+  std::vector<std::string> parts;
+  std::vector<std::unique_ptr<char[]>> buffers;
+  std::unique_ptr<std::atomic<int>[]> busy;
+  size_t threads;
+  std::atomic<int> misuse{0};
+  std::atomic<int> calls{0};
+  line_blocks(const std::string& json, size_t lines, size_t threads)
+      : buffers(threads), busy(new std::atomic<int>[threads]), threads(threads) {
+    for (size_t t = 0; t < threads; t++) busy[t] = 0;
+    size_t pos = 0, n = 0, start = 0;
+    while (pos < json.size()) {
+      size_t end = json.find('\n', pos);
+      pos = end == std::string::npos ? json.size() : end + 1;
+      if (++n == lines || pos == json.size()) {
+        parts.push_back(json.substr(start, pos - start));
+        start = pos;
+        n = 0;
+      }
+    }
+  }
+  ndjson_blocks blocks(size_t hint = 0) {
+    ndjson_blocks b;
+    b.count = parts.size();
+    b.size_hint = hint;
+    b.get = [this](size_t worker, size_t i, simdjson::padded_string_view* out) -> status {
+      calls++;
+      if (worker >= threads || busy[worker]++ != 0) misuse++;
+      const std::string& part = parts[i];
+      buffers[worker].reset(new char[part.size() + simdjson::SIMDJSON_PADDING]);
+      std::memcpy(buffers[worker].get(), part.data(), part.size());
+      *out = simdjson::padded_string_view(buffers[worker].get(), part.size(),
+                                          part.size() + simdjson::SIMDJSON_PADDING);
+      busy[worker]--;
+      if (part.find("\"fail\"") != std::string::npos) return status{"cannot get block"};
+      return status{};
+    };
+    return b;
+  }
+};
+
+// Converts blocks: the same MessagePack as from the whole input.
+static void test_blocks() {
+  std::string big;
+  for (int i = 0; i < 20000; i++) {
+    big += "{\"id\":" + std::to_string(i * 7919) + ",\"name\":\"user" + std::to_string(i) +
+           "\",\"tags\":[\"a\",\"b\"],\"score\":" + std::to_string(i) + ".5}\n";
+    if (i % 1000 == 0) big += "\n   \n";  // blank lines, and blocks without documents
+  }
+  simdjson::padded_string pbig(big);
+  std::string reference;
+  CHECK(ndjson_to_msgpack(pbig, &reference).ok());
+  const allocator strict{strict_reallocate, strict_deallocate, nullptr};
+  for (size_t threads : {1, 2, 7, 32}) {
+    for (size_t lines : {1, 100, 3000, 50000}) {
+      msgpack_options options;
+      options.threads = threads;
+      line_blocks source(big, lines, threads);
+      for (size_t hint : {size_t(0), big.size()}) {
+        msgpack_writer w(options, strict);
+        CHECK(w.write_json("[0]", 3).ok());  // appended after what is there
+        size_t count = 5;
+        CHECK(w.write_ndjson(source.blocks(hint), &count).ok());
+        CHECK(count == 20005);
+        CHECK(w.view() == unhex("9100") + reference);
+        // Twice: the writer keeps its threads' buffers.
+        CHECK(w.write_ndjson(source.blocks(hint)).ok());
+        CHECK(w.view().size() == 2 + 2 * reference.size());
+      }
+      CHECK(source.misuse == 0);
+      CHECK(size_t(source.calls) == 4 * source.parts.size());
+    }
+  }
+  // No blocks: nothing.
+  {
+    msgpack_writer w;
+    ndjson_blocks none;
+    CHECK(w.write_ndjson(none).ok());
+    CHECK(w.view().empty());
+  }
+  // Errors name the first block that fails, and the document in it.
+  const std::string bad = "1\n2\n3\n[tru]\n5\n{\n";
+  const std::string spanning = "1\n[\n2]\n";
+  const std::string get_fails = "1\n2\n\"fail\"\n[tru]\n";
+  for (size_t threads : {1, 4}) {
+    msgpack_options options;
+    options.threads = threads;
+    for (int k = 0; k < 20; k++) {  // the first failure, whatever the timing
+      msgpack_writer w(options);
+      CHECK(w.write_json("[0]", 3).ok());
+      line_blocks b1(bad, 2, threads);
+      status s = w.write_ndjson(b1.blocks());
+      CHECK(contains(s.message, "(block 1, document 1)"));
+      CHECK(hex(w.view()) == "9100");  // nothing written
+      line_blocks b2(spanning, 1, threads);
+      s = w.write_ndjson(b2.blocks());
+      CHECK(contains(s.message, "(block 1, document 0)"));
+      line_blocks b3(get_fails, 1, threads);
+      s = w.write_ndjson(b3.blocks());
+      CHECK(s.message == "cannot get block");
+      CHECK(hex(w.view()) == "9100");
+    }
+  }
+}
+
 int main() {
+  test_blocks();
   test_integers();
   test_floats();
   test_scalars();

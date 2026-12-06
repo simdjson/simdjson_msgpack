@@ -221,6 +221,39 @@ block in place. So the output is written once in fresh memory (as with a new
 writer each time, or the buffer of a Python `bytes`), and no thread waits for
 the others unless its four buffers are full.
 
+### Input in blocks
+
+When the JSON comes in pieces that are made as they are converted, such as the
+frames of a compressed file, it need never be whole in memory. Describe it as
+`ndjson_blocks`: a number of blocks, and a function that gives block `i` to
+worker `w`. Each of up to `options.threads` threads takes the next block, asks
+for it and converts it, and the output is put in order as above.
+
+```cpp
+std::vector<std::string> buffers(threads);  // one per worker, reused
+simdjson_msgpack::ndjson_blocks blocks;
+blocks.count = frames.size();
+blocks.get = [&](size_t worker, size_t i, simdjson::padded_string_view* out) {
+  std::string& b = buffers[worker];
+  decompress(frames[i], &b);                // your code
+  size_t size = b.size();
+  b.resize(size + simdjson::SIMDJSON_PADDING);
+  *out = simdjson::padded_string_view(b.data(), size, b.size());
+  return simdjson_msgpack::status{};        // or an error, which stops the conversion
+};
+blocks.size_hint = total_json_size;          // if known: we reserve as much output
+simdjson_msgpack::msgpack_options options;
+options.threads = threads;
+simdjson_msgpack::msgpack_writer writer(options);
+simdjson_msgpack::status s = writer.write_ndjson(blocks);
+```
+
+Each block must hold whole documents, after those of the block before it. The
+view of a block must stay valid until its worker asks for another block: a
+worker may reuse one buffer. There is no second conversion in one thread: an
+error is that of the first block that fails, and names the block and the
+document in the block.
+
 ## Writing into your own buffer
 
 By default the writers grow a buffer from `malloc`. To write into memory of

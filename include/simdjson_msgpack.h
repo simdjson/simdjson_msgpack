@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -59,6 +60,26 @@ struct msgpack_options {
   size_t block_size{1 << 20};
 };
 
+// Newline-delimited JSON in blocks that are made as they are converted: say,
+// the frames of a compressed file, which each thread decompresses and
+// converts in turn, so that the whole input never needs to be in memory.
+// Block i holds whole documents (a document may not span two blocks), which
+// come after the documents of block i - 1.
+struct ndjson_blocks {
+  // The number of blocks.
+  size_t count{0};
+  // Sets *block to the block number index, for the worker number worker, in
+  // [0, threads): a view after which SIMDJSON_PADDING bytes may be read. The
+  // view need only stay valid until the next call with the same worker, so
+  // that a worker may reuse one buffer. Calls with different workers come at
+  // the same time, from different threads; each block is asked for once.
+  // An error stops the conversion, and is returned.
+  std::function<status(size_t worker, size_t index, simdjson::padded_string_view* block)> get;
+  // The bytes of JSON in all the blocks, if known (otherwise zero): we
+  // reserve as many bytes of output.
+  size_t size_hint{0};
+};
+
 // Converts JSON to MessagePack: integers take the smallest integer encoding
 // (positive ones the unsigned encodings), other numbers are float64, strings,
 // arrays and objects (maps) the smallest header for their size. Keys and
@@ -84,6 +105,12 @@ class msgpack_writer {
   // is written.
   status write_ndjson(simdjson::padded_string_view json, size_t* count = nullptr);
   status write_ndjson(const char* json, size_t length, size_t* count = nullptr);
+  // The same, for blocks, on up to options.threads threads (options.block_size
+  // plays no part). The output is the same as from converting the blocks one
+  // after the other. There is no second conversion in one thread: a document
+  // that spans two blocks is an error, and an error names its block (the
+  // first block that fails) and its document in the block, counted from 0.
+  status write_ndjson(const ndjson_blocks& blocks, size_t* count = nullptr);
   // The MessagePack written so far.
   std::string_view view() const;
   // Gives up the MessagePack written so far: a buffer from malloc (to free
